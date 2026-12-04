@@ -2,11 +2,15 @@
 
 Runs on GitHub Actions each weekday. Waits until 9:10:20 IST (after the
 pre-open order collection closes), fetches F&O pre-open data from NSE,
-builds the top-5 PNG card and sends it to Telegram. If anything fails it
-sends a Telegram alert so you can fall back to a manual CSV upload.
+builds the top-5 PNG card and sends it to Telegram. If NSE blocks the fetch,
+the bot asks for the F&O pre-open CSV on Telegram, waits up to FALLBACK_WAIT_MIN
+minutes (default 10) for you to send it, and builds the cards from that file.
+The job's timeout-minutes in the workflow must allow for this wait (20 is safe).
 
 Local test without NSE or Telegram:
     python preopen_bot.py --csv MW-Pre-Open-Market-FO-19-Oct-2026.csv --no-send
+Test the Telegram fallback (skips NSE, accepts any day's CSV):
+    python preopen_bot.py --test-fallback
 """
 import argparse, io, math, os, re, sys, time, traceback, zipfile, json
 from datetime import datetime, timedelta
@@ -140,6 +144,136 @@ def data_date(js):
             except ValueError:
                 pass
     return None
+
+
+# ---------------------------------------------------------------- Telegram CSV fallback
+# When NSE blocks the fetch, ask for the CSV on Telegram, wait for it, check it,
+# and continue with it exactly as if the fetch had worked.
+WAIT_MIN = float(os.environ.get("FALLBACK_WAIT_MIN", "10"))
+CSV_COLS = ["SYMBOL", "FINAL PRICE", "%CHANGE", "BEST BID QTY", "BEST ASK QTY",
+            "BEST BID PRICE", "BEST ASK PRICE"]
+MIN_ROWS = 100          # F&O list has ~210 stocks; a Nifty 50 file is rejected
+
+
+def tg_call(method, http_timeout=30, **params):
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=params, timeout=http_timeout)
+    try:
+        data = r.json()
+    except ValueError:
+        raise RuntimeError(f"Telegram {method}: HTTP {r.status_code}")
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {data.get('description', r.status_code)}")
+    return data["result"]
+
+
+def check_csv(content, filename, today, any_date=False):
+    """Returns (DataFrame, None) for a usable F&O pre-open CSV, else (None, reason)."""
+    m = re.search(r"(\d{1,2}-[A-Za-z]{3}-\d{4})", filename)
+    if m and not any_date:
+        try:
+            d = datetime.strptime(m.group(1), "%d-%b-%Y").date()
+        except ValueError:
+            d = None
+        if d and d != today:
+            return None, f"That file is for {d:%d-%b-%Y}. I need today's ({today:%d-%b-%Y})."
+    try:
+        df = pd.read_csv(io.BytesIO(content), dtype=str, encoding="utf-8-sig")
+    except Exception as e:
+        return None, f"I couldn't read that file as a CSV ({type(e).__name__})."
+    df.columns = [str(c).strip() for c in df.columns]
+    by_norm = {" ".join(c.split()).upper(): c for c in df.columns}
+    missing = [c for c in CSV_COLS if c not in by_norm]
+    if missing:
+        return None, "That isn't the F&O pre-open CSV (missing columns: " + ", ".join(missing) + ")."
+    df = df.rename(columns={by_norm[c]: c for c in CSV_COLS + ["FINAL VOLUME"] if c in by_norm})
+    n = int(df["FINAL PRICE"].map(num).notna().sum())
+    if n < MIN_ROWS:
+        return None, f"That file has only {n} stocks with a price. Pick F&O (not Nifty 50) before downloading."
+    df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip()
+    return df, None
+
+
+def wait_for_csv(reason, today, minutes=None, any_date=False):
+    """Asks for the CSV on Telegram and waits. Returns (DataFrame, file name) or (None, None)."""
+    if not TOKEN or not CHAT:
+        print("Telegram not configured; can't wait for a CSV")
+        return None, None
+    minutes = minutes or WAIT_MIN
+    chat = str(CHAT).strip()
+    start = time.time()
+    deadline = start + minutes * 60
+    dl_txt = datetime.fromtimestamp(deadline, IST).strftime("%H:%M")
+    try:                                    # skip anything sent before now
+        old = tg_call("getUpdates", offset=-1, timeout=0)
+        offset = old[-1]["update_id"] + 1 if old else None
+    except Exception as e:
+        print("Can't read Telegram updates:", e)
+        alert(f"Pre-open card failed: NSE fetch blocked ({reason}) and I can't receive files ({e}). "
+              f"Download the F&O pre-open CSV and send it to Claude manually: {PAGE}")
+        return None, None
+
+    alert(f"NSE blocked the pre-open fetch ({reason}).\n"
+          f"Send me today's F&O pre-open CSV here by {dl_txt} and I'll make the cards.\n\n"
+          f"1. Open {PAGE}\n2. Select F&O, tap Download (.csv)\n3. Share the file to this chat")
+    print(f"Waiting for the CSV on Telegram until {dl_txt} IST")
+
+    def ack():                              # mark handled messages as read
+        if offset is not None:
+            try:
+                tg_call("getUpdates", offset=offset, timeout=0)
+            except Exception:
+                pass
+
+    while True:
+        left = deadline - time.time()
+        if left < 1:
+            break
+        poll = int(min(25, max(1, left)))
+        try:
+            params = {"timeout": poll, "allowed_updates": ["message"]}
+            if offset is not None:
+                params["offset"] = offset
+            updates = tg_call("getUpdates", http_timeout=poll + 15, **params)
+        except Exception as e:
+            print("getUpdates error:", e)
+            time.sleep(3)
+            continue
+        for u in updates:
+            offset = u["update_id"] + 1
+            msg = u.get("message") or {}
+            if str(msg.get("chat", {}).get("id")) != chat or msg.get("date", 0) < start - 5:
+                continue
+            doc = msg.get("document")
+            if not doc:
+                if msg.get("photo"):
+                    alert("That's a picture. Please send the CSV file itself.")
+                continue
+            name = doc.get("file_name") or "file"
+            if not name.lower().endswith(".csv"):
+                alert(f"{name} isn't a .csv file. Please send the F&O pre-open CSV.")
+                continue
+            try:
+                path = tg_call("getFile", file_id=doc["file_id"])["file_path"]
+                r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=30)
+                r.raise_for_status()
+                content = r.content
+            except Exception as e:
+                alert(f"Couldn't download {name} ({e}). Please send it again.")
+                continue
+            df, err = check_csv(content, name, today, any_date)
+            if err:
+                alert(err + " Send the right file and I'll try again.")
+                continue
+            save_debug("telegram-" + os.path.basename(name), content)
+            ack()
+            alert(f"Got it: {len(df)} stocks from {name}. Building the cards…")
+            print(f"Received {name}: {len(df)} rows")
+            return df, name
+
+    ack()
+    alert(f"No CSV received by {dl_txt}, so no cards from the bot today. You can still send the CSV to Claude.")
+    print("Timed out waiting for the CSV.")
+    return None, None
 
 
 # ---------------------------------------------------------------- analysis
@@ -588,7 +722,10 @@ def main():
     ap.add_argument("--no-send", action="store_true", help="Don't send to Telegram")
     ap.add_argument("--date", help="Date label for --csv tests, e.g. 2026-10-19")
     ap.add_argument("--avgvol", help="JSON file {symbol: avg volume} for --csv tests")
+    ap.add_argument("--test-fallback", action="store_true",
+                    help="Skip NSE and go straight to the Telegram CSV wait (accepts any day's CSV)")
     a = ap.parse_args()
+    a.any_date = a.test_fallback
     global TOKEN
     if a.no_send:
         TOKEN = ""
@@ -610,10 +747,13 @@ def main():
             avgv, src = get_avg_volumes(None, today)
         except Exception as e:
             print("Average volume prefetch failed:", e)
-        if not a.now:
+        if not a.now and not a.test_fallback:
             wait_until(FETCH_AT)
-        df, last_err = None, None
-        while df is None:
+        df, last_err, blocked = None, None, 0
+        if a.test_fallback:                    # pretend NSE refused, to test the Telegram wait
+            last_err = RuntimeError("test run")
+            df = None
+        while df is None and not a.test_fallback:
             try:
                 s = nse_session()
                 js = fetch_json(s)
@@ -631,13 +771,20 @@ def main():
             except Exception as e:
                 last_err = e
                 print("Fetch attempt failed:", e)
-                if past(GIVE_UP_AT):
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                blocked = blocked + 1 if code in (401, 403) else 0
+                if past(GIVE_UP_AT) or blocked >= 2:   # NSE is blocking this server: ask for the CSV now
                     break
                 time.sleep(15)
         if df is None:
-            alert("Pre-open card failed: couldn't fetch data from NSE "
-                  f"({type(last_err).__name__}). Download the F&O pre-open CSV and send it to Claude manually: {PAGE}")
-            sys.exit(1)
+            reason = type(last_err).__name__
+            code = getattr(getattr(last_err, "response", None), "status_code", None)
+            if code:
+                reason += f" {code}"
+            df, fname = wait_for_csv(reason, today, any_date=a.any_date)
+            if df is None:
+                sys.exit(1)
+            note = "Built from the CSV sent on Telegram (NSE blocked the automatic fetch)."
 
     top, b = analyse(df)
     if not top:
